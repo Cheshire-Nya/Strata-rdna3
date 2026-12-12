@@ -1,0 +1,67 @@
+{
+ "exe": "build-q4lite/strata",
+ "args": [
+  "--pack",
+  "/models/qwen4-35b-a3b/pack-trunk40",
+  "--native",
+  "/models/qwen4-35b-a3b/qwen4-35b-a3b-trunk40.gguf",
+  "--native-dense-gguf",
+  "/models/qwen4-35b-a3b/qwen4-35b-a3b-trunk40.gguf",
+  "--ple-gguf",
+  "/models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+  "--expert-profile",
+  "/models/qwen4-35b-a3b/expert-profile.bin",
+  "--expert-cache",
+  "auto",
+  "--prefill",
+  "16384",
+  "--max-context",
+  "1048576",
+  "--kv",
+  "int8",
+  "--spec",
+  "3",
+  "--vram-reserve-mib",
+  "512",
+  "--mtp",
+  "/models/qwen4-35b-a3b/mtp-rt",
+  "--tensor-parallel",
+  "2",
+  "--mtp-draft-vocab",
+  "/models/qwen4-35b-a3b/dflash2-pack/draft_vocab_full.bin",
+  "--kv-grow"
+ ],
+ "gpu": [
+  0,
+  1
+ ],
+ "layer_split": "20",
+ "port": 18432,
+ "env": {
+  "STRATA_NO_ARENA_THP": "1",
+  "LD_LIBRARY_PATH": ".venv/lib/python3.13/site-packages/_rocm_sdk_libraries_gfx110X_dgpu/lib:.venv/lib/python3.13/site-packages/_rocm_sdk_core/lib",
+  "GPU_MAX_HW_QUEUES": "8"
+ },
+ "tokenizer": "/models/qwen4-35b-a3b/pack-trunk40/tokenizer",
+ "user_args": [
+  "--spec",
+  "8",
+  "--draft-conf",
+  "0.35"
+ ],
+ "drafting": "dflash2",
+ "dflash2": {
+  "pack": "/models/qwen4-35b-a3b/dflash2-pack/qwen4-35b-a3b-dflash2-q8_0.pack",
+  "family": "qwen4",
+  "tap": "block-input"
+ },
+ "vision": {
+  "exe": "build-vision/bin/strata-vision",
+  "mmproj": "/models/qwen4-35b-a3b/mmproj-BF16.gguf",
+  "model": "/models/qwen4-35b-a3b/qwen4-35b-a3b-trunk40.gguf",
+  "gpu": false,
+  "max_tokens": 300,
+  "threads": 16
+ },
+ "_note": "2-GPU RX 7900 XTX TP + CPU-resident own-tower strata-vision (Qwen4-35B-A3B). Edit model/mmproj paths and threads (e.g. 16-28 for Ryzen 9 9950X) for your machine; serve/server.py automatically adds --vision when the 'vision' block is present."
+}
