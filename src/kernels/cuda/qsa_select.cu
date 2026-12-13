@@ -5,6 +5,9 @@
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
 #include <cstdlib>
+#include <chrono>
+#include <mutex>
+#include <thread>
 #include <cstring>
 //
 // AMD tensor cores: ROCWMMA (16x16x16, FP16 operands, FP32 accumulation) where the CUDA TF32 path cannot run
@@ -1159,6 +1162,86 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
     block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude perf-20261211] QSAQUAD: the decode scorer with four lanes per key block instead of a warp.  block_scores_multi_kernel
+// reads a key block with all 32 lanes and reduces each (query, head) dot product with five shuffles: 20 shuffles and 4 LDS.128
+// query reads per (block, query), which bound it, not the key reads (gfx1100, 256K context, 5 queries: 104 us a call, about
+// 3x the time its 32 MiB of pooled keys need at full bandwidth).  Here a wave scores 8 key blocks at once: lane (slot, j) holds the j-th quarter of block 8g + slot (float4
+// slices j + {0, 16, 8, 24, 4, 20, 12, 28}: exactly the groups lane j of the xor-shuffle sum adds before its last two levels),
+// the call's queries sit in LDS, and per (block, query, head) the quarter's partials are added in that tree order, then
+// combined with two quad shuffles (xor 2, xor 1) - the same pairs at every level as the warp's xor 16, 8, 4, 2, 1 sum (float
+// add commutes), the same per-slice expression, the heads' relus summed 0..3 from 0.0f: the same score bits (the prompt
+// path's block_scores_thread_kernel uses the same tree).  The tail block n_bid (the dead key, +1e9 for a partial block) is
+// scored by CTA 0's first wave the same way.  Every block b < n_bid of a query and its tail are written, nothing else - the
+// multi kernel's set.  STRATA_QSA_QUAD=0: the multi kernel; STRATA_QSA_QUAD_GRID: the grid (default 384:
+// back-to-back on gfx1100 the best of 256/384/512/1024 at 256K-1M; 5 queries: 104 -> 50 us at 256K, 457 -> 217 us at 1M,
+// within 0.5 us of the multi kernel at 1K-4K).
+__device__ __forceinline__ float quad_part(const float4 k4, const float4 q4) {
+    return k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;   // block_scores_kernel's per-lane expression
+}
+__device__ __forceinline__ float quad_score(const float4 (&kk)[8], const float4* __restrict__ qv) {
+    constexpr int QG[8] = {0, 16, 8, 24, 4, 20, 12, 28};
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const float4* qh = qv + h * (IDX_DIM / 4);
+        const float c = ((quad_part(kk[0], qh[QG[0]]) + quad_part(kk[1], qh[QG[1]])) +
+                         (quad_part(kk[2], qh[QG[2]]) + quad_part(kk[3], qh[QG[3]]))) +
+                        ((quad_part(kk[4], qh[QG[4]]) + quad_part(kk[5], qh[QG[5]])) +
+                         (quad_part(kk[6], qh[QG[6]]) + quad_part(kk[7], qh[QG[7]])));
+        const float d = c + __shfl_xor_sync(0xffffffffu, c, 2);    // lane j: c_j + c_(j^2)
+        const float e = d + __shfl_xor_sync(0xffffffffu, d, 1);    // (c0 + c2) + (c1 + c3)
+        score += e > 0.0f ? e : 0.0f;
+    }
+    return score;
+}
+__global__ void __launch_bounds__(256) block_scores_quad_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                                                                const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                                                                int nq, int64_t max_blocks, float* __restrict__ out) { STRATA_KACQ();
+    __shared__ __align__(16) float4 qs[MQ * IDX_HEADS * (IDX_DIM / 4)];
+    __shared__ int64_t s_nbid[MQ], s_nkv[MQ];
+    constexpr int QG[8] = {0, 16, 8, 24, 4, 20, 12, 28};
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int slot = lane >> 2, j4 = lane & 3;
+    if (t < MQ) {
+        s_nbid[t] = t < nq ? steps[t * kStepCount + kStepNBid] : -1;
+        s_nkv[t] = t < nq ? steps[t * kStepCount + kStepNKv] : 0;
+    }
+    __syncthreads();
+    int64_t top = -1;
+    for (int i = 0; i < MQ; ++i) top = s_nbid[i] > top ? s_nbid[i] : top;
+    const int64_t lim = top < max_blocks ? top : max_blocks;   // key blocks [0, lim); each query's own n_bid is its tail
+    const int64_t ngroups = lim > 0 ? (lim + 7) / 8 : 0;
+    if ((int64_t) blockIdx.x * 8 >= ngroups && blockIdx.x != 0) return;   // CTA-uniform: no group for this CTA
+    for (int i = t; i < nq * IDX_HEADS * (IDX_DIM / 4); i += blockDim.x) qs[i] = reinterpret_cast<const float4*>(q_idx)[i];
+    __syncthreads();
+    if (blockIdx.x == 0 && w == 7) {   // first, by CTA 0's last wave (beside the other waves' groups): the tail blocks: lane group `slot` scores query `slot`'s block n_bid with the dead key
+        float4 kk[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) kk[m] = reinterpret_cast<const float4*>(dead)[j4 + QG[m]];
+        float score = quad_score(kk, qs + (slot < nq ? slot : 0) * IDX_HEADS * (IDX_DIM / 4) + j4);
+        const int64_t nbid = slot < nq ? s_nbid[slot] : -1;
+        if (j4 == 0 && nbid >= 0 && nbid < max_blocks) {
+            if (s_nkv[slot] % R != 0) score += 1e9f;
+            out[(int64_t) slot * max_blocks + nbid] = score;
+        }
+    }
+    const int64_t wstride = (int64_t) gridDim.x * 8;
+    for (int64_t g = (int64_t) blockIdx.x * 8 + w; g < ngroups; g += wstride) {
+        const int64_t b = g * 8 + slot;
+        const bool valid = b < lim;
+        const float4* kp = reinterpret_cast<const float4*>(pooled + (valid ? b : 0) * IDX_DIM);
+        float4 kk[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) kk[m] = kp[j4 + QG[m]];
+        for (int qi = 0; qi < nq; ++qi) {   // wave-uniform: every lane takes the shuffles
+            const float score = quad_score(kk, qs + qi * IDX_HEADS * (IDX_DIM / 4) + j4);
+            if (j4 == 0 && valid && b < s_nbid[qi]) out[(int64_t) qi * max_blocks + b] = score;
+        }
+    }
+}
+#endif
+
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
 // single-query call of block_scores_multi_kernel (qsa_block_scores_slots).
 struct ScoreSlotKeys {
@@ -1858,6 +1941,17 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores halve: %s\n", cudaGetErrorString(e)); std::exit(1); }
             return;
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude perf-20261211] QSAQUAD (default on): the four-lanes-per-block decode scorer, the same score bits
+        static const bool quad = [] { const char* v = std::getenv("STRATA_QSA_QUAD"); return v == nullptr || std::atoi(v) != 0; }();
+        if (quad) {
+            static const unsigned qgrid = [] { const char* v = std::getenv("STRATA_QSA_QUAD_GRID"); const int g = v ? std::atoi(v) : 0; return g > 0 ? (unsigned) g : 384u; }();
+            block_scores_quad_kernel<<<qgrid, 256, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores quad: %s\n", cudaGetErrorString(e)); std::exit(1); }
+            return;
+        }
+#endif
         // [claude] STRATA_SCORES_GRID=G (default 256): the decode scorer's grid (it strides over the blocks)
         static const unsigned sgrid = [] { const char* v = std::getenv("STRATA_SCORES_GRID"); const int g = v ? std::atoi(v) : 0; return g > 0 ? (unsigned) g : 256u; }();
         block_scores_multi_kernel<<<sgrid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
@@ -3145,6 +3239,511 @@ __global__ void __launch_bounds__(ST) topk_kernel(const float* __restrict__ scor
     }
 }
 }  // namespace qsapf
+// [claude lctx-20261211] DPF: the DECODE selection with an exact int8 pre-filter (long contexts, q4_lite, HIP).
+// The decode scorer reads every pooled key (fp32, 512 B a block) of the context for each verify window: at ~1M cells 128 MiB per
+// QSA layer, ~200 us of the ~290 us selection.  Here a per-state SHADOW of the keys (144 B rows: 128 int8 codes, the fp32 scale
+// and the codes' L1) is read instead, and only the candidate blocks are rescored with the production scorer's arithmetic:
+//   0. convert: the shadow rows of blocks [min(W, nb_min - 1), nb_max) from the pooled keys (W: the first row not yet converted
+//      in this EPOCH - the verifier's host count, staged with the window's positions and moved on whenever the pooled keys may
+//      have changed outside its long windows (a request, a short window, a step back): a new epoch converts every live row and
+//      starts without a list; a decode writes a pooled row only when one of its rows completes the block, n_bid - 1, so later
+//      windows convert 1-3 rows).  c_i = rint(k_i / s_b), s_b = max|k| / 127 -> |k_i - s_b c_i| <= s_b (0.5 + 127 u); a
+//      non-finite key: s_b = NaN (every row marks the block).
+//   1. exact scores (block_scores_quad_kernel's arithmetic, the rows read through a list) of S = the previous window's
+//      candidate list, and of each row's tail block n_bid with the dead key (as the quad kernel's CTA 0 wave 7); each score
+//      also lands in its row's 16-bit histogram (order_key >> 16, weighted by cells).
+//   2. L(row) = the lower edge of the histogram bin holding the width-th largest cell key of {S's blocks < n_bid, the tail}:
+//      a subset's width-th largest is <= the full one's, so L <= T(row), the production threshold (S too light: L = -inf).
+//   3. mark: every block b < n_bid of a row whose int8 bound s~ + E reaches L(row) (mark_kernel: the rows' queries quantized
+//      too, a_h = s_b sq_h dot4(c, d) exact in integers; E covers both quantizations and the production dot's fp32 error), one
+//      bit per block.  An unmarked block has s <= s~ + E < L <= T: the production top-k does not select it (strictly below the
+//      threshold, not even a tie).
+//   4. the ascending list of marked blocks (qsapf::list_kernel); it is S for the next window.
+//   5. the listed blocks (and the tail) rescored exactly for every row (as 1., a fresh histogram); 6. topk_kernel
+//      (block_topk_kernel's rule) over the listed blocks < n_bid and the tail, its threshold's top 16 bits from the
+//      histogram: every block it can select carries its production score -> the same ids.
+namespace qsadpf {
+constexpr int CT = 256;
+constexpr int kCtlW = 0, kCtlCnt = 1, kCtlSeen = 2;   // the per-layer control ints (qsa_decode_select_dpf's `ctl`)
+constexpr int HB = 65536, KT = 1024, CCAP = 4096;      // histogram bins per row (order_key >> 16); thr/topk threads; kept entries
+constexpr int SROW = 144;   // shadow row bytes: 128 int8 codes, float2 {s_b, sum_i |c_i|} at 128, float2 {||k - s_b c||_2, ||c||_2} at 136
+// 0. one wave per block row (grid-stride); the row's float2 at byte 128 = {s_b, sum_i |c_i|}
+// [claude qsasplit] the conversion as a device function: convert_kernel, or the first rescore launch (STRATA_DPF_FUSECV, one launch less)
+__device__ __forceinline__ void convert_rows(const float* __restrict__ pooled, uint8_t* __restrict__ shadow,
+                                             const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
+                                             const int32_t* __restrict__ ctl, const int32_t* __restrict__ epoch,
+                                             int64_t wave, int64_t nwaves) {
+    int64_t nb_min = max_blocks, nb_max = 0;
+    for (int i = 0; i < nq; ++i) {
+        const int64_t nb = steps[i * kStepCount + kStepNBid];
+        nb_min = nb < nb_min ? nb : nb_min;
+        nb_max = nb > nb_max ? nb : nb_max;
+    }
+    if (nb_max > max_blocks) nb_max = max_blocks;
+    int64_t lo = nb_min - 1;
+    const int64_t wv = ctl[kCtlSeen] == *epoch ? (int64_t) ctl[kCtlW] : 0;   // another epoch: every live row
+    if (wv < lo) lo = wv;
+    if (lo < 0) lo = 0;
+    const int lane = threadIdx.x & 31;
+    for (int64_t b = lo + wave; b < nb_max; b += nwaves) {
+        const float4 x = reinterpret_cast<const float4*>(pooled + b * IDX_DIM)[lane];
+        const bool fin = isfinite(x.x) && isfinite(x.y) && isfinite(x.z) && isfinite(x.w);
+        float m = fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w)));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const bool all_fin = __all(fin);
+        float s = m / 127.0f;
+        uint32_t packed = 0;
+        int l1 = 0, c2 = 0;
+        float r2 = 0.f;
+        if (!all_fin) s = __int_as_float(0x7fc00000);   // NaN: every row marks the block, its exact score decides
+        else if (s > 0.0f) {
+            const float v[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float c = rintf(v[j] / s);
+                c = fminf(fmaxf(c, -127.0f), 127.0f);
+                const int ci = (int) c;
+                l1 += ci < 0 ? -ci : ci;
+                c2 += ci * ci;
+                const float e = v[j] - s * c;   // [claude qsasplit] the actual residual (its rounding: the margin below)
+                r2 += e * e;
+                packed |= ((uint32_t) (uint8_t) (int8_t) ci) << (8 * j);
+            }
+        } else {   // s == 0: every key 0, the codes 0, the residual 0
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            l1 += __shfl_xor_sync(0xffffffffu, l1, o);
+            c2 += __shfl_xor_sync(0xffffffffu, c2, o);
+            r2 += __shfl_xor_sync(0xffffffffu, r2, o);
+        }
+        reinterpret_cast<uint32_t*>(shadow + b * SROW)[lane] = packed;
+        if (lane == 0) {
+            *reinterpret_cast<float2*>(shadow + b * SROW + IDX_DIM) = make_float2(s, (float) l1);
+            // [claude qsasplit] the pad: {||k - s c||_2, ||c||_2}, both rounded UP: |fl(v - fl(s c)) - (v - s c)| <= 2u (127 s + |e|)
+            // per entry, so ||e||_2 grows by at most sqrt(128) * 2u * 128 s ~ 1.7e-4 s; the sum of squares' own rounding ~ 1e-5 relative
+            const float r2u = sqrtf(r2) * 1.0001f + 2e-4f * s;
+            const float c2u = sqrtf((float) c2) * 1.000001f;   // c2 <= 128 * 127^2: exact in fp32
+            *reinterpret_cast<float2*>(shadow + b * SROW + IDX_DIM + 8) = make_float2(r2u, c2u);
+        }
+    }
+}
+__global__ void __launch_bounds__(CT) convert_kernel(const float* __restrict__ pooled, uint8_t* __restrict__ shadow,
+                                                     const int32_t* __restrict__ steps, int nq,
+                                                     int64_t max_blocks, const int32_t* __restrict__ ctl,
+                                                     const int32_t* __restrict__ epoch) { STRATA_KACQ();
+    convert_rows(pooled, shadow, steps, nq, max_blocks, ctl, epoch, ((int64_t) blockIdx.x * CT + threadIdx.x) >> 5,
+                 ((int64_t) gridDim.x * CT) >> 5);
+}
+// 1. / 5. exact scores of the listed blocks for every row (block_scores_quad_kernel per block: the same bits); with_tail:
+//    each row's tail block n_bid with the dead key, as that kernel's CTA 0 last wave
+__global__ void __launch_bounds__(256) rescore_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                                                      const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq,
+                                                      int64_t max_blocks, float* __restrict__ out, const int32_t* __restrict__ list,
+                                                      const int32_t* __restrict__ ctl, const int32_t* __restrict__ epoch,
+                                                      int with_tail, int* __restrict__ hist,
+                                                      uint8_t* __restrict__ cv_shadow = nullptr) { STRATA_KACQ();
+    if (cv_shadow != nullptr)   // [claude qsasplit] the conversion in this launch (it reads pooled, writes the shadow; no ctl write)
+        convert_rows(pooled, cv_shadow, steps, nq, max_blocks, ctl, epoch, ((int64_t) blockIdx.x * 256 + threadIdx.x) >> 5,
+                     ((int64_t) gridDim.x * 256) >> 5);
+    __shared__ __align__(16) float4 qs[MQ * IDX_HEADS * (IDX_DIM / 4)];
+    __shared__ int64_t s_nbid[MQ], s_nkv[MQ];
+    __shared__ int64_t s_top;
+    constexpr int QG[8] = {0, 16, 8, 24, 4, 20, 12, 28};
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int slot = lane >> 2, j4 = lane & 3;
+    const int64_t n = ctl[kCtlSeen] == *epoch ? (int64_t) ctl[kCtlCnt] : 0;   // another epoch: no list
+    const int64_t ngroups = (n + 7) / 8;
+    if ((int64_t) blockIdx.x * 8 >= ngroups && !(with_tail && blockIdx.x == 0)) return;
+    if (t < MQ) {
+        s_nbid[t] = t < nq ? steps[t * kStepCount + kStepNBid] : -1;
+        s_nkv[t] = t < nq ? steps[t * kStepCount + kStepNKv] : 0;
+    }
+    if (t == 0) {
+        int64_t top = 0;
+        for (int i = 0; i < nq; ++i) { const int64_t nb = steps[i * kStepCount + kStepNBid]; top = nb > top ? nb : top; }
+        s_top = top < max_blocks ? top : max_blocks;
+    }
+    for (int i = t; i < nq * IDX_HEADS * (IDX_DIM / 4); i += blockDim.x) qs[i] = reinterpret_cast<const float4*>(q_idx)[i];
+    __syncthreads();
+    if (with_tail && blockIdx.x == 0 && w == 7) {
+        float4 kk[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) kk[m] = reinterpret_cast<const float4*>(dead)[j4 + QG[m]];
+        float score = quad_score(kk, qs + (slot < nq ? slot : 0) * IDX_HEADS * (IDX_DIM / 4) + j4);
+        const int64_t nbid = slot < nq ? s_nbid[slot] : -1;
+        if (j4 == 0 && nbid >= 0 && nbid < max_blocks) {
+            if (s_nkv[slot] % R != 0) score += 1e9f;
+            out[(int64_t) slot * max_blocks + nbid] = score;
+            const int wt = (int) (s_nkv[slot] - nbid * R);   // the tail's cells (0: none)
+            if (wt > 0) atomicAdd(&hist[(int64_t) slot * HB + (order_key(score) >> 16)], wt);
+        }
+    }
+    const int64_t wstride = (int64_t) gridDim.x * 8;
+    for (int64_t g = (int64_t) blockIdx.x * 8 + w; g < ngroups; g += wstride) {
+        const int64_t li = g * 8 + slot;
+        const int64_t b0 = li < n ? (int64_t) list[li] : -1;
+        const bool valid = b0 >= 0 && b0 < s_top;   // a list of an earlier, longer context: rows past this one's are not read
+        const int64_t b = valid ? b0 : 0;
+        const float4* kp = reinterpret_cast<const float4*>(pooled + (valid ? b : 0) * IDX_DIM);
+        float4 kk[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) kk[m] = kp[j4 + QG[m]];
+        for (int qi = 0; qi < nq; ++qi) {   // wave-uniform: every lane takes the shuffles
+            const float score = quad_score(kk, qs + qi * IDX_HEADS * (IDX_DIM / 4) + j4);
+            if (j4 == 0 && valid && b >= 0 && b < s_nbid[qi] && b < max_blocks) {
+                out[(int64_t) qi * max_blocks + b] = score;
+                atomicAdd(&hist[(int64_t) qi * HB + (order_key(score) >> 16)], R);
+            }
+        }
+    }
+}
+// 2./6. a row's cell histogram over the top 16 bits of order_key (built by the rescore with atomics, left zero here): the bin B
+//    where the cumulative weight from the top reaches `width`, the cells in the bins above it (`above`); B = -1 when the
+//    histogram holds fewer than `width` cells.  KT threads, 64 bins each in descending order.
+__device__ __forceinline__ void hist_boundary(int* __restrict__ h, int64_t width, int& B, int& above, int* s_w, int* s_res) {
+    const int t = threadIdx.x;
+    const int lo = HB - 64 * (t + 1);
+    int v[64];
+    int sum = 0;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const int4 x = reinterpret_cast<const int4*>(h + lo)[k];
+        v[4 * k] = x.x; v[4 * k + 1] = x.y; v[4 * k + 2] = x.z; v[4 * k + 3] = x.w;
+        sum += (x.x + x.y) + (x.z + x.w);
+    }
+    if (t == 0) { s_res[0] = -1; s_res[1] = 0; }
+    int total;
+    const int before = qsapf::scan_excl(sum, s_w, total);   // (synchronizes: s_res is set before any thread writes it below)
+    if ((int64_t) before < width && (int64_t) (before + sum) >= width) {
+        int cum = before;
+        for (int k = 63; k >= 0; --k) {
+            if ((int64_t) (cum + v[k]) >= width) { s_res[0] = lo + k; s_res[1] = cum; break; }
+            cum += v[k];
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 16; ++k) reinterpret_cast<int4*>(h + lo)[k] = make_int4(0, 0, 0, 0);   // left zero for the next build
+    __syncthreads();
+    B = s_res[0];
+    above = s_res[1];
+}
+// 2. L(row) = the lower edge of the bin holding the width-th largest cell key over S + the tail: <= that key <= T(row)
+// [claude qsasplit] the queries' int8 quantization for mark_kernel, once per call (it was redone by every mark CTA): after L[8]
+// in the same buffer, QP = MQ * IDX_HEADS (row, head) pairs: int32 qd[QP][IDX_DIM / 4], float sA[QP], sB[QP], sS[QP], int bad[MQ]
+constexpr int QP = MQ * IDX_HEADS;
+constexpr int QX_QD = 8, QX_SA = QX_QD + QP * (IDX_DIM / 4), QX_SB = QX_SA + QP, QX_SS = QX_SB + QP, QX_Q2 = QX_SS + QP, QX_ET = QX_Q2 + QP,
+              QX_BAD = QX_ET + QP;
+static_assert(QX_BAD + MQ <= kQsaDpfLFloats, "qsa dpf: L too small for the quantized queries");
+__device__ __forceinline__ void quantize_head(const float* __restrict__ q_idx, int rh, int lane, int32_t* qd, float* sA, float* sB,
+                                              float* sS, float* sQ2, float* sET, bool& bad) {
+    const float4 v = reinterpret_cast<const float4*>(q_idx)[rh * (IDX_DIM / 4) + lane];
+    const bool fin = isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && isfinite(v.w);
+    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    float a1 = (fabsf(v.x) + fabsf(v.y)) + (fabsf(v.z) + fabsf(v.w));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+    }
+    bad = !__all(fin);
+    const float sq = m / 127.0f;
+    uint32_t packed = 0;
+    float q2 = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w), et = 0.f;
+    if (sq > 0.0f) {
+        const float x[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float c = rintf(x[j] / sq);
+            c = fminf(fmaxf(c, -127.0f), 127.0f);
+            const float e = x[j] - sq * c;
+            et += e * e;
+            packed |= ((uint32_t) (uint8_t) (int8_t) (int) c) << (8 * j);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        q2 += __shfl_xor_sync(0xffffffffu, q2, o);
+        et += __shfl_xor_sync(0xffffffffu, et, o);
+    }
+    qd[rh * (IDX_DIM / 4) + lane] = (int32_t) packed;
+    if (lane == 0) {
+        sA[rh] = 0.5025f * a1 * 1.0001f; sB[rh] = 0.5025f * sq; sS[rh] = sq;
+        sQ2[rh] = sqrtf(q2) * 1.0001f;                 // [claude qsasplit] ||q_h||_2, rounded up
+        sET[rh] = sqrtf(et) * 1.0001f + 2e-4f * sq;    // ||q_h - sq d_h||_2, rounded up (as convert's residual)
+    }
+}
+__global__ void __launch_bounds__(KT) thr_kernel(const int32_t* __restrict__ steps, int* __restrict__ hist,
+                                                 float* __restrict__ L, const float* __restrict__ q_idx) { STRATA_KACQ();
+    __shared__ int s_w[33], s_res[2];
+    __shared__ int s_qbad;
+    const int64_t qi = blockIdx.x;
+    {
+        const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
+        if (threadIdx.x == 0) s_qbad = 0;
+        __syncthreads();
+        if (wv < IDX_HEADS) {
+            bool bad = false;
+            quantize_head(q_idx, (int) qi * IDX_HEADS + wv, lane, reinterpret_cast<int32_t*>(L + QX_QD), L + QX_SA, L + QX_SB,
+                          L + QX_SS, L + QX_Q2, L + QX_ET, bad);
+            if (bad && lane == 0) s_qbad = 1;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) reinterpret_cast<int32_t*>(L + QX_BAD)[qi] = s_qbad;
+    }
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], width = st[kStepWidth];
+    int B, above;
+    hist_boundary(hist + qi * HB, n_kv <= width ? (int64_t) 1 << 40 : width, B, above, s_w, s_res);
+    if (threadIdx.x == 0) L[qi] = B <= 0 ? -__builtin_inff() : qsapf::okey_inv((uint32_t) B << 16);   // NaN keys sit in bin 0
+}
+// 3. one thread per block.  The rows' queries quantized here (every CTA the same way): d_i = rint(q_i / sq_h), sq_h = max|q_h| / 127,
+//    so q.k = s_b sq_h sum_i c_i d_i + s_b sum_i eta_i c_i + sum_i q_i eps_i with |eta_i| <= sq_h (0.5 + 127u), |eps_i| <= s_b (0.5 + 127u):
+//    a_h = s_b sq_h dot4(c, d) (an exact integer sum) and E_h = s_b (0.5025 |q_h|_1 + 0.5025 sq_h |c|_1) + 1e-6 |a_h| (0.5025 also
+//    covers the production dot's own fp32 error, gamma_128 * 127 s_b |q_h|_1).  A non-finite query: every block marked.
+__global__ void __launch_bounds__(CT) mark_kernel(const uint8_t* __restrict__ shadow, const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq,
+                                                  int64_t max_blocks, const float* __restrict__ L, uint32_t* __restrict__ bits,
+                                                  int64_t words, int32_t* __restrict__ ctl, const int32_t* __restrict__ epoch) { STRATA_KACQ();
+    __shared__ __align__(16) int32_t qd[MQ * IDX_HEADS * (IDX_DIM / 4)];
+    __shared__ float sA[MQ * IDX_HEADS], sB[MQ * IDX_HEADS], sS[MQ * IDX_HEADS], sL[MQ];
+    __shared__ float sQ2[MQ * IDX_HEADS], sET[MQ * IDX_HEADS];
+    __shared__ int64_t s_nbid[MQ];
+    __shared__ int64_t s_top;
+    __shared__ int s_bad, s_cnt;
+    const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
+    if (t == 0) s_cnt = 0;
+    if (blockIdx.x == 0 && t == 0) {   // convert, rescore and thr (earlier kernels) are done with the old state: this epoch's from here
+        ctl[kCtlW] = 0x7fffffff;
+        ctl[kCtlSeen] = *epoch;
+    }
+    if (t == 0) {
+        int64_t top = 0;
+        for (int i = 0; i < nq; ++i) { const int64_t nb = steps[i * kStepCount + kStepNBid]; top = nb > top ? nb : top; }
+        s_top = top < max_blocks ? top : max_blocks;
+        s_bad = 0;
+    }
+    __syncthreads();
+    const int64_t b0 = (int64_t) blockIdx.x * CT;
+    if (b0 >= s_top) {   // no live block here: zero words only
+        const int64_t wd = b0 / 32 + t;
+        if (t < CT / 32 && wd < words) bits[wd] = 0u;
+        if (t == 0) reinterpret_cast<int32_t*>(bits + words)[blockIdx.x] = 0;
+        return;
+    }
+    if (t < MQ) {
+        s_nbid[t] = t < nq ? steps[t * kStepCount + kStepNBid] : -1;
+        sL[t] = t < nq ? L[t] : 0.f;
+    }
+    // [claude qsasplit] the queries' quantization from thr_kernel (the same values the per-CTA loop computed)
+    {
+        const int32_t* gqd = reinterpret_cast<const int32_t*>(L + QX_QD);
+        for (int i = t; i < nq * IDX_HEADS * (IDX_DIM / 4); i += CT) qd[i] = gqd[i];
+        if (t < nq * IDX_HEADS) {
+            sA[t] = L[QX_SA + t]; sB[t] = L[QX_SB + t]; sS[t] = L[QX_SS + t]; sQ2[t] = L[QX_Q2 + t]; sET[t] = L[QX_ET + t];
+        }
+        if (t < nq && reinterpret_cast<const int32_t*>(L + QX_BAD)[t] != 0) s_bad = 1;
+    }
+    __syncthreads();
+    const int64_t b = b0 + t;
+    bool cand = false;
+    if (b < s_top) {
+        if (s_bad) cand = true;
+        int32_t cw[IDX_DIM / 4];
+        const int4* cp = reinterpret_cast<const int4*>(shadow + b * SROW);
+#pragma unroll
+        for (int m = 0; m < IDX_DIM / 16; ++m) {
+            const int4 v = cp[m];
+            cw[4 * m] = v.x; cw[4 * m + 1] = v.y; cw[4 * m + 2] = v.z; cw[4 * m + 3] = v.w;
+        }
+        const float2 mt = *reinterpret_cast<const float2*>(shadow + b * SROW + IDX_DIM);
+        const float sb = mt.x, l1 = mt.y;
+        const float2 mt2 = *reinterpret_cast<const float2*>(shadow + b * SROW + IDX_DIM + 8);
+        const float r2b = mt2.x, c2b = mt2.y;
+        for (int qi = 0; qi < nq && !cand; ++qi) {
+            if (b >= s_nbid[qi]) continue;
+            float sapx = 0.f, e = 0.f;
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const int4* dh = reinterpret_cast<const int4*>(qd + (qi * IDX_HEADS + h) * (IDX_DIM / 4));
+                int acc = 0;
+#pragma unroll
+                for (int k = 0; k < IDX_DIM / 16; ++k) {
+                    const int4 d4 = dh[k];
+                    acc = __dp4a(cw[4 * k], d4.x, acc);
+                    acc = __dp4a(cw[4 * k + 1], d4.y, acc);
+                    acc = __dp4a(cw[4 * k + 2], d4.z, acc);
+                    acc = __dp4a(cw[4 * k + 3], d4.w, acc);
+                }
+                const int rh = qi * IDX_HEADS + h;
+                const float a = sb * sS[rh] * (float) acc;
+                sapx += a > 0.f ? a : 0.f;
+                // [claude qsasplit] two valid bounds of |q.k - a| (+ the production dot's fp32 error), the smaller one:
+                //   box  : s_b (0.5025 |q|_1 + 0.5025 sq |c|_1)                       (the per-entry worst case)
+                //   CS   : ||q||_2 ||k - s_b c||_2 + s_b ||q - sq d||_2 ||c||_2 + 8e-6 ||q||_2 (s_b ||c||_2 + ||k - s_b c||_2)
+                //          (q.k - a = q.e + s_b eta.c; the dot's error <= gamma_128 sum |q_i k_i| <= gamma_128 ||q||_2 ||k||_2)
+                //   a NaN box term (s_b NaN) is kept: `cs < box` is false then, so the block is marked as before
+                const float box = sb * (sA[rh] + sB[rh] * l1);
+                const float cs = sQ2[rh] * r2b + sb * sET[rh] * c2b + 8e-6f * sQ2[rh] * (sb * c2b + r2b);
+                e += (cs < box ? cs : box) + 1e-6f * fabsf(a);
+            }
+            const float hi = sapx + (1.001f * e + 1e-6f * sapx + 1e-30f);
+            cand = !(hi < sL[qi]);
+        }
+    }
+    const uint32_t m = (uint32_t) __ballot(cand);
+    if ((t & 31) == 0 && b / 32 < words) bits[b / 32] = m;
+    // [claude qsasplit] this CTA's candidate count (list_mc_kernel's offsets), after the bit words
+    if ((t & 31) == 0) atomicAdd(&s_cnt, __popc(m));
+    __syncthreads();
+    if (t == 0) reinterpret_cast<int32_t*>(bits + words)[blockIdx.x] = s_cnt;
+}
+// [claude qsasplit] 4'. the ascending list with LC-thread CTAs, one bit word per thread: a CTA's offset is the sum of the mark CTAs'
+// counts before its first word (CT / 32 words per mark CTA), its threads' positions an exclusive scan of their words' popcounts -
+// the same list as qsapf::list_kernel (ascending block ids), the count written by the last CTA.
+static_assert(CT == 256, "qsa_dpf_bits_words assumes 256 blocks per mark CTA");
+constexpr int LC = 256, LMW = CT / 32;   // list CTA threads (= words per list CTA); bit words per mark CTA
+__global__ void __launch_bounds__(LC) list_mc_kernel(const uint32_t* __restrict__ bits, int64_t words, int32_t* __restrict__ list,
+                                                     int32_t* __restrict__ cnt) { STRATA_KACQ();
+    __shared__ int s_w[33];
+    __shared__ int s_off;
+    const int t = threadIdx.x;
+    const int32_t* counts = reinterpret_cast<const int32_t*>(bits + words);
+    const int64_t w0 = (int64_t) blockIdx.x * LC;
+    const int64_t nprev = w0 / LMW;   // mark CTAs wholly before this CTA's words (LC is a multiple of LMW)
+    int part = 0;
+    for (int64_t i = t; i < nprev; i += LC) part += counts[i];
+    int tot;
+    const int dummy = qsapf::scan_excl(part, s_w, tot);
+    (void) dummy;
+    if (t == 0) s_off = tot;
+    __syncthreads();
+    const int64_t w = w0 + t;
+    const uint32_t m0 = w < words ? bits[w] : 0u;
+    int ltot;
+    int pos = s_off + qsapf::scan_excl(__popc(m0), s_w, ltot);
+    uint32_t m = m0;
+    while (m) { const int j = __ffs(m) - 1; m &= m - 1; list[pos++] = (int32_t) (w * 32 + j); }
+    if (blockIdx.x == gridDim.x - 1 && t == 0) *cnt = s_off + ltot;
+}
+// 7. block_topk_kernel's rule over the listed blocks < n_bid (ascending) and the tail: the boundary bin B from the histogram
+//    of the exact scores; one ordered pass keeps the entries with key >= B << 16 (every cell the rule can select) in LDS;
+//    the low 16 bits of the threshold by two radix passes over those; then the old kernel's output pass over them (the same
+//    order: entry order, cells equal to the threshold lowest index first).  More than CCAP kept entries: the passes run over
+//    the whole list instead (the same result, slower).
+__global__ void __launch_bounds__(KT) topk_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps,
+                                                  int64_t max_blocks, int64_t cap, const int32_t* __restrict__ list,
+                                                  const int32_t* __restrict__ cnt, int* __restrict__ hist,
+                                                  int32_t* __restrict__ ids) { STRATA_KACQ();
+    __shared__ int cb[CCAP];
+    __shared__ uint32_t ck[CCAP];
+    __shared__ int hist8[256];
+    __shared__ int s_w[33], s_res[2], s_wc[32];
+    __shared__ int s_digit, s_above, s_n, s_kept;
+    const int64_t qi = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
+    int B, above16;
+    hist_boundary(hist + qi * HB, n_kv <= width ? (int64_t) 1 << 40 : width, B, above16, s_w, s_res);
+    if (n_kv <= width) { for (int64_t j = t; j < n_kv; j += KT) out[j] = (int32_t) j; return; }
+    const float* sc = scores + qi * max_blocks;
+    if (t == 0) {
+        int lo = 0, hi = *cnt;
+        while (lo < hi) { const int mid = (lo + hi) >> 1; if (list[mid] < n_bid) lo = mid + 1; else hi = mid; }
+        s_n = lo;
+        s_kept = 0;
+    }
+    __syncthreads();
+    const int64_t nl = s_n, ne = nl + 1;   // entry nl: the tail block
+    auto blk = [&](int64_t e) -> int64_t { return e < nl ? (int64_t) list[e] : n_bid; };
+    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
+    const uint32_t bmin = B < 0 ? 0u : (uint32_t) B;
+    // the ordered keep pass.  [claude qsasplit] KT * 4 entries a tile, 4 consecutive ones per thread (their gathers in flight
+    // together, one block scan a tile instead of a ballot round per KT entries): the kept entries land in the same (entry) order
+    static_assert(KT == 1024, "keep tile");
+    for (int64_t base = 0; base < ne; base += (int64_t) KT * 4) {
+        int64_t b[4];
+        uint32_t kk[4];
+        bool keep[4];
+        int c = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int64_t e = base + (int64_t) t * 4 + j;
+            b[j] = 0; kk[j] = 0; keep[j] = false;
+            if (e < ne) {
+                b[j] = blk(e);
+                kk[j] = order_key(sc[b[j]]);
+                keep[j] = weight(b[j]) > 0 && (kk[j] >> 16) >= bmin;
+            }
+            c += keep[j] ? 1 : 0;
+        }
+        int tot;
+        int pos = qsapf::scan_excl(c, s_w, tot) + s_kept;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (keep[j]) { if (pos < CCAP) { cb[pos] = (int) b[j]; ck[pos] = kk[j]; } ++pos; }
+        __syncthreads();
+        if (t == 0) s_kept += tot;
+        __syncthreads();
+    }
+    const bool small = s_kept <= CCAP;
+    const int64_t n = small ? s_kept : ne;
+    auto ent = [&](int64_t i, int64_t& b, uint32_t& kk) {
+        if (small) { b = cb[i]; kk = ck[i]; } else { b = blk(i); kk = order_key(sc[b]); }
+    };
+    const int64_t per = (n + KT - 1) / KT;
+    const int64_t e0 = (int64_t) t * per, e1 = (e0 + per < n) ? e0 + per : n;
+    // the low 16 bits of the threshold (entries in bin B only; `above16` counts the bins above)
+    uint32_t prefix = bmin << 16;
+    int above = above16;
+    for (int shift = 8; shift >= 0; shift -= 8) {
+        if (t < 256) hist8[t] = 0;
+        __syncthreads();
+        const uint32_t hi_mask = 0xffffffffu << (shift + 8);
+        for (int64_t i = e0; i < e1; ++i) {
+            int64_t b; uint32_t kk; ent(i, b, kk);
+            const int w = weight(b);
+            if (w == 0) continue;
+            if ((kk & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist8[(kk >> shift) & 255], w);
+        }
+        __syncthreads();
+        const int hv = t < 256 ? hist8[255 - t] : 0;
+        int tot;
+        const int before = qsapf::scan_excl(hv, s_w, tot) + above;
+        const int d = 255 - t;
+        if (t < 256 && ((before < width && before + hv >= width) || (d == 0 && before < width))) { s_digit = d; s_above = before; }
+        __syncthreads();
+        prefix |= (uint32_t) s_digit << shift;
+        above = s_above;
+        __syncthreads();
+    }
+    const uint32_t thr = prefix;
+    const int64_t eq_budget = width - above;
+    int gt = 0, eq = 0;
+    for (int64_t i = e0; i < e1; ++i) {
+        int64_t b; uint32_t kk; ent(i, b, kk);
+        const int w = weight(b);
+        if (w == 0) continue;
+        if (kk > thr) gt += w; else if (kk == thr) eq += w;
+    }
+    int tot;
+    const int eq_before = qsapf::scan_excl(eq, s_w, tot);
+    int64_t my_eq = eq_budget - eq_before;
+    if (my_eq < 0) my_eq = 0;
+    if (my_eq > eq) my_eq = eq;
+    int64_t wpos = qsapf::scan_excl(gt + (int) my_eq, s_w, tot);
+    int64_t eq_left = my_eq;
+    for (int64_t i = e0; i < e1; ++i) {
+        int64_t b; uint32_t kk; ent(i, b, kk);
+        const int w = weight(b);
+        if (w == 0) continue;
+        if (kk > thr) { for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c); }
+        else if (kk == thr) { for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = (int32_t) (b * R + c); }
+    }
+}
+}  // namespace qsadpf
 }  // namespace
 
 bool qsa_block_select_prefilter(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
@@ -3226,9 +3825,103 @@ bool qsa_block_select_prefilter(const float* pooled, const float* dead, const fl
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa prefilter: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
 }
+// [claude qsasplit PROFILING ONLY] STRATA_DPF_TIMING=1: device-clock stamps between the DPF kernels, accumulated in mapped host
+// memory (works inside captured graphs); a host thread prints the per-kernel averages every 20 s.
+namespace dpftim {
+struct Slots { unsigned long long last, acc[8], calls, cnt; };
+__global__ void stamp_kernel(Slots* sl, int k, const int32_t* cnt) {
+    const unsigned long long t = wall_clock64();
+    if (k > 0) sl->acc[k - 1] += t - sl->last;
+    sl->last = t;
+    if (k == 7) { sl->calls += 1; sl->cnt += (unsigned long long) *cnt; }
+}
+inline Slots* slots_for_device() {
+    static Slots* host[8] = {};
+    static Slots* dev[8] = {};
+    static std::once_flag printer;
+    int d = 0; cudaGetDevice(&d);
+    if (d < 0 || d >= 8) return nullptr;
+    if (host[d] == nullptr) {
+        void* p = nullptr;
+        hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;   // the first call may come during a capture
+        hipThreadExchangeStreamCaptureMode(&mode);
+        const cudaError_t ae = cudaHostAlloc(&p, sizeof(Slots), cudaHostAllocMapped);
+        hipThreadExchangeStreamCaptureMode(&mode);
+        if (ae != cudaSuccess) { std::fprintf(stderr, "dpf timing: host alloc failed\n"); return nullptr; }
+        std::memset(p, 0, sizeof(Slots));
+        void* dp = nullptr; cudaHostGetDevicePointer(&dp, p, 0);
+        host[d] = (Slots*) p; dev[d] = (Slots*) dp;
+    }
+    std::call_once(printer, [] {
+        std::thread([] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(20));
+                for (int i = 0; i < 8; ++i) {
+                    const Slots* h = host[i];
+                    if (h == nullptr || h->calls == 0) continue;
+                    const double c = (double) h->calls, us = 0.01;   // wall_clock64: 100 MHz on gfx11
+                    std::fprintf(stderr, "dpf timing dev%d: %llu calls | us/call convert %.1f rescore1 %.1f thr %.1f mark %.1f list %.1f "
+                                 "rescore2 %.1f topk %.1f | list %.0f blocks\n", i, h->calls, h->acc[0] / c * us, h->acc[1] / c * us,
+                                 h->acc[2] / c * us, h->acc[3] / c * us, h->acc[4] / c * us, h->acc[5] / c * us, h->acc[6] / c * us,
+                                 (double) h->cnt / c);
+                }
+            }
+        }).detach();
+    });
+    return dev[d];
+}
+}  // namespace dpftim
+// [claude lctx-20261211] DPF host side (see namespace qsadpf above).  STRATA_QSA_DPF=0: off (false, nothing launched).
+bool qsa_decode_select_dpf(const float* pooled, const float* dead, uint8_t* shadow, const float* q_idx,
+                           const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
+                           int32_t* ids, int32_t* list, int32_t* ctl, const int32_t* epoch, uint32_t* bits, float* L, int32_t* hist,
+                           void* stream) {
+    static const int env = [] { const char* v = std::getenv("STRATA_QSA_DPF"); return v ? std::atoi(v) : 1; }();
+    if (env == 0 || nq <= 0 || nq > MQ || shadow == nullptr || list == nullptr || ctl == nullptr ||
+        epoch == nullptr || bits == nullptr || L == nullptr || hist == nullptr)
+        return false;
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t words = (max_blocks + 31) / 32;
+    int32_t* const cnt = ctl + qsadpf::kCtlCnt;
+    static const bool tim = [] { const char* v = std::getenv("STRATA_DPF_TIMING"); return v && std::atoi(v) != 0; }();
+    dpftim::Slots* const sl = tim ? dpftim::slots_for_device() : nullptr;
+    int ki = 0;
+    auto mark = [&] { if (sl) dpftim::stamp_kernel<<<1, 1, 0, st>>>(sl, ki++, cnt); };
+    mark();
+    // [claude qsasplit] the conversion runs inside the first rescore launch (one launch less, -4.5 us/layer); STRATA_DPF_FUSECV=0: its own
+    static const bool fusecv = [] { const char* v = std::getenv("STRATA_DPF_FUSECV"); return v == nullptr || std::atoi(v) != 0; }();
+    constexpr int rg = 384;
+    if (!fusecv) qsadpf::convert_kernel<<<128, qsadpf::CT, 0, st>>>(pooled, shadow, steps, (int) nq, max_blocks, ctl, epoch);
+    mark();
+    qsadpf::rescore_kernel<<<rg, 256, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores, list, ctl, epoch, 1, hist,
+                                                fusecv ? shadow : nullptr);
+    mark();
+    qsadpf::thr_kernel<<<(unsigned) nq, qsadpf::KT, 0, st>>>(steps, hist, L, q_idx);
+    mark();
+    qsadpf::mark_kernel<<<(unsigned) ((max_blocks + qsadpf::CT - 1) / qsadpf::CT), qsadpf::CT, 0, st>>>(shadow, q_idx, steps, (int) nq,
+                                                                                                    max_blocks, L, bits, words, ctl, epoch);
+    mark();
+    static const bool lmc = [] { const char* v = std::getenv("STRATA_DPF_LISTMC"); return v == nullptr || std::atoi(v) != 0; }();
+    if (lmc) qsadpf::list_mc_kernel<<<(unsigned) ((words + qsadpf::LC - 1) / qsadpf::LC), qsadpf::LC, 0, st>>>(bits, words, list, cnt);
+    else qsapf::list_kernel<<<1, qsapf::TT, 0, st>>>(bits, words, list, cnt, max_blocks);
+    mark();
+    qsadpf::rescore_kernel<<<rg, 256, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores, list, ctl, epoch, 1, hist);
+    mark();
+    qsadpf::topk_kernel<<<(unsigned) nq, qsadpf::KT, 0, st>>>(scores, steps, max_blocks, cap, list, cnt, hist, ids);
+    mark();
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa dpf: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
 #else
 bool qsa_block_select_prefilter(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t, const QsaShapes&,
                                 float*, int32_t*, void*, int64_t) {
+    return false;
+}
+bool qsa_decode_select_dpf(const float*, const float*, uint8_t*, const float*, const int32_t*, int64_t, int64_t,
+                           int64_t, const QsaShapes&, float*, int32_t*, int32_t*, int32_t*, const int32_t*, uint32_t*, float*, int32_t*,
+                           void*) {
     return false;
 }
 #endif  // __HIPCC__

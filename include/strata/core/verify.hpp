@@ -176,6 +176,11 @@ public:
     /// [claude] N2: capture_all also captures the long-context twins (STRATA_TOPK_SPLIT_MIN) - the pipelined decode's
     /// verifiers; off where the stage verifiers never decode past the threshold pipelined (tensor parallel)
     void set_eager_long(bool on) { eager_long_ = on; }
+    /// [claude lctx-20261211] DPF: the pooled keys may have changed outside this verifier's windows (a new request, a restored
+    /// or handed-over state): the next long window converts the whole shadow and starts without a candidate list
+#if STRATA_QSA_DPF_LAYOUT
+    void dpf_invalidate() { dpf_prev_long_ = false; }
+#endif
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
@@ -298,8 +303,13 @@ public:
     // `next_`, so the head-side accessors forward to it as a layer split's do).  Before init.
     struct TpLink {
         int rank = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+        float* inbox[4] = {};        ///< this card's inboxes (device addresses), by exchange slot k % kTpSlots (tp.hpp)
+        float* peer_inbox[4] = {};   ///< the peer card's inboxes, as this device addresses them
+#else
         float* inbox[2] = {};        ///< this card's inboxes (device addresses of pinned pages), by exchange parity
         float* peer_inbox[2] = {};   ///< the peer card's inboxes, as this device addresses them
+#endif
         uint32_t* flag = nullptr;    ///< this card's flag: the peer raises it when its partial is in my inbox
         uint32_t* flag_h = nullptr;  ///< ... its host address (the watchdog releases it)
         uint32_t* peer_flag = nullptr;
@@ -833,6 +843,18 @@ private:
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+#if STRATA_QSA_DPF_LAYOUT
+    // [claude lctx-20261211] DPF (qsa_decode_select_dpf): per QSA layer a list [max_blocks] and control ints [4]; one bit row and
+    // the 8 bounds (scratch); the host epoch (staged after the positions) and the last staged window it was decided for
+    int32_t* dpf_list_ = nullptr;
+    int32_t* dpf_ctl_ = nullptr;
+    uint32_t* dpf_bits_ = nullptr;
+    float* dpf_L_ = nullptr;
+    int32_t* dpf_hist_ = nullptr;   ///< [8][65536] the rows' score histograms (zero between calls)
+    int32_t dpf_epoch_ = 0;
+    int64_t dpf_prev_pos0_ = -1;
+    bool dpf_prev_long_ = false;
+#endif
 };
 
 }  // namespace strata::core
