@@ -757,7 +757,9 @@ static void run_host_jobs(const std::vector<HostJob>& jobs, int nt) {
 
 bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState* const* stage_ss, const int* stage_dev,
                    int n_stages, const int64_t* stage_lb, SessionState* const* tp_ss, const int* tp_dev, int64_t cells,
-                   bool to_tp, std::string& err, int64_t host_skip_pages, int64_t host_only_pages) {
+                   bool to_tp, std::string& err, int64_t host_skip_pages, int64_t host_only_pages,
+                   int64_t res_skip_pages) {
+    static const bool res_skip_on = [] { const char* v = std::getenv("STRATA_TP_RES_SKIP"); return v == nullptr || v[0] != '0'; }();
     const bool check_only = host_only_pages <= -2;   // [claude] the precopy check (STRATA_TP_PRECOPY_CHECK)
     if (check_only) host_only_pages = -2 - host_only_pages;
     const bool host_only = host_only_pages >= 0;
@@ -831,15 +833,20 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                     return false;
                 }
                 // [page][kv_head][PS][...]: card r's kv-heads of every page
-                auto pool = [&](const void* fp, const void* hp, uint64_t per_head, uint64_t pages) -> bool {
-                    if (fp == nullptr || hp == nullptr || pages == 0) return true;
+                auto pool = [&](const void* fp, const void* hp, uint64_t per_head, uint64_t pages, uint64_t p0 = 0) -> bool {
+                    if (fp == nullptr || hp == nullptr || pages <= p0) return true;
                     const uint64_t fpitch = NKV * PS * per_head, hpitch = nkv * PS * per_head, w = nkv * PS * per_head;
-                    const uint8_t* f = (const uint8_t*) fp + r * w;
-                    if (to_tp) return copy2d(stg, tp_dev[r], (void*) hp, hpitch, d0, f, fpitch, w, pages, err);
-                    return copy2d(stg, d0, (void*) f, fpitch, tp_dev[r], hp, hpitch, w, pages, err);
+                    const uint8_t* f = (const uint8_t*) fp + p0 * fpitch + r * w;
+                    const uint8_t* h = (const uint8_t*) hp + p0 * hpitch;
+                    const uint64_t cnt = pages - p0;
+                    if (to_tp) return copy2d(stg, tp_dev[r], (void*) h, hpitch, d0, f, fpitch, w, cnt, err);
+                    return copy2d(stg, d0, (void*) f, fpitch, tp_dev[r], h, hpitch, w, cnt, err);
                 };
                 // the VRAM pools: every slot (streamed) or the used pages (resident)
                 const uint64_t vp = F.kv_mode == 1 ? (uint64_t) F.n_slots : pages_used;
+                // Resident K/V incremental skip: pages [0, rp0) are already identical on both sides.
+                const uint64_t rp0 = (F.kv_mode == 0 && res_skip_on && res_skip_pages > 0 && !check_only)
+                                         ? std::min<uint64_t>(vp, (uint64_t) res_skip_pages) : 0;
                 if (host_only && F.kv_mode != 1) continue;
                 // [claude] STRATA_TP_MOVE_NOPOOL=1: a streamed layer's VRAM pool is a cache of the host copy (every writer
                 // writes the host copy): the receiving side starts with nothing resident (its map reset, the first
@@ -855,9 +862,9 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                     if (rd >= 0 && rd < 64) stg.used[rd] = true;
                 }
                 if (!host_only && !skip_pool &&
-                    (!pool(F.k_pool, H.k_pool, HD * 2, vp) || !pool(F.v_pool, H.v_pool, HD * 2, vp) ||
-                     !pool(F.k_q, H.k_q, HD, vp) || !pool(F.v_q, H.v_q, HD, vp) || !pool(F.k_scale, H.k_scale, scale_row, vp) ||
-                     !pool(F.v_scale, H.v_scale, scale_row, vp) || !pool(F.k_q4, H.k_q4, q4_row, vp) || !pool(F.v_q4, H.v_q4, q4_row, vp)))
+                    (!pool(F.k_pool, H.k_pool, HD * 2, vp, rp0) || !pool(F.v_pool, H.v_pool, HD * 2, vp, rp0) ||
+                     !pool(F.k_q, H.k_q, HD, vp, rp0) || !pool(F.v_q, H.v_q, HD, vp, rp0) || !pool(F.k_scale, H.k_scale, scale_row, vp, rp0) ||
+                     !pool(F.v_scale, H.v_scale, scale_row, vp, rp0) || !pool(F.k_q4, H.k_q4, q4_row, vp, rp0) || !pool(F.v_q4, H.v_q4, q4_row, vp, rp0)))
                     return false;
                 if (F.kv_mode == 1) {   // streamed: the host copy (the used pages), the page table, the slot map
                     // [claude] both host copies are pinned RAM: CPU threads (run_host_jobs) unless STRATA_TP_MOVE_THREADS=0
@@ -906,8 +913,17 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                     return copy2d(stg, d0, (void*) f, bytes, tp_dev[r], h, bytes, bytes, 1, err);
                 };
                 if (to_tp || r == 0) {   // back: rank 0's copy (both are the same)
+                    uint64_t ip0 = 0;
+                    if (res_skip_on && res_skip_pages > 0 && !check_only && sf.idx_block > 0) {
+                        const uint64_t full_rows = ((uint64_t) res_skip_pages * PS) / (uint64_t) sf.idx_block;
+                        ip0 = full_rows > 0 ? std::min<uint64_t>(prow, full_rows - 1) : 0;   // keep 1-row margin
+                    }
+                    const uint64_t idx_off = ip0 * ID * 4;
+                    const uint64_t idx_bytes = (prow > ip0) ? (prow - ip0) * ID * 4 : 0;
                     if (!flat(F.idx_tail, H.idx_tail, TS * 4) || !flat(F.idx_dead, H.idx_dead, ID * 4) ||
-                        !flat(F.idx_pooled, H.idx_pooled, prow * ID * 4) || !flat(F.idx_block_pos, H.idx_block_pos, 4))
+                        !flat(F.idx_pooled ? (const uint8_t*) F.idx_pooled + idx_off : nullptr,
+                              H.idx_pooled ? (const uint8_t*) H.idx_pooled + idx_off : nullptr, idx_bytes) ||
+                        !flat(F.idx_block_pos, H.idx_block_pos, 4))
                         return false;
                 }
             }

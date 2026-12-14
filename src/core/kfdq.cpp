@@ -161,15 +161,26 @@ void* watcher(void*) {
                 if (logon && all[ng]) fprintf(stderr, "[kfdq %.3f] gpu %u shared: %d compute queues, %d of other processes -> park all %d of ours\n", wall(), q.a.gpu_id, tot, others, gpu_queues(q.a.gpu_id));
                 gpus[ng++] = q.a.gpu_id;
             }
-            for (auto& q : qs) {
-                if (!q.used || q.parked) continue;
-                int g = 0;
-                while (g < ng && gpus[g] != q.a.gpu_id) g++;
-                if (g < ng && (all[g] || (q.util && gpu_queues(q.a.gpu_id) > slots))) {
-                    double t0 = wall();
-                    int rc = set_pct(q, 0);
-                    if (rc == 0) { q.parked = 1; parked = true; }
-                    if (logon) fprintf(stderr, "[kfdq %.3f] park gpu %u q %u rc %d ioctl_ms %.2f\n", wall(), q.a.gpu_id, q.a.queue_id, rc, (wall() - t0) * 1e3);
+            // Park enough idle queues per GPU to bring active compute queues <= slots (utility queue first, then
+            // excess queues when priority/auxiliary streams push a card past slots+1, e.g. 10 queues with DFlash2).
+            int need[16] = {};
+            for (int g = 0; g < ng; g++) {
+                int cnt = gpu_queues(gpus[g]);
+                need[g] = all[g] ? cnt : (cnt > slots ? (cnt - (int) slots) : 0);
+            }
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = kMaxQueues - 1; i >= 0; i--) {
+                    auto& q = qs[i];
+                    if (!q.used || q.parked) continue;
+                    if (pass == 0 ? !q.util : q.util) continue;
+                    int g = 0;
+                    while (g < ng && gpus[g] != q.a.gpu_id) g++;
+                    if (g < ng && need[g] > 0) {
+                        double t0 = wall();
+                        int rc = set_pct(q, 0);
+                        if (rc == 0) { q.parked = 1; parked = true; need[g]--; }
+                        if (logon) fprintf(stderr, "[kfdq %.3f] park gpu %u q %u util %d rc %d ioctl_ms %.2f\n", wall(), q.a.gpu_id, q.a.queue_id, q.util, rc, (wall() - t0) * 1e3);
+                    }
                 }
             }
             if (!parked) last_act = t;   // nothing over the slots: look again after another idle period

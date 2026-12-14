@@ -60,6 +60,20 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
     return nullptr;                                         // table full: the history outgrew its capacity
 }
 
+void SuffixDrafter::sync_prefix(const int64_t* tokens, size_t n) {
+    const size_t h = hist_.size();
+    bool extends = h <= n;
+    for (size_t i = 0; extends && i < h; ++i)
+        if (hist_[i] != (int32_t) tokens[i]) extends = false;
+    if (extends) {
+        last_match_ = 0;
+        for (size_t i = h; i < n; ++i) append((int32_t) tokens[i]);
+    } else {
+        reset();
+        for (size_t i = 0; i < n; ++i) append((int32_t) tokens[i]);
+    }
+}
+
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         hist_.push_back(tokens[i]);

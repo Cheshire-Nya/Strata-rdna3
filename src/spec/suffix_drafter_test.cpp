@@ -176,6 +176,27 @@ void unit_tests() {
         check(bad == 0, "randomized proposals are real continuations within bounds");
         check(proposals > 1000, "randomized test exercised proposals");
     }
+    {   // sync_prefix bit-identical to reset() + append() on both extending and diverging histories
+        SuffixDrafter a(3, 16, 1024), b(3, 16, 1024);
+        std::vector<int64_t> p1 = {10, 20, 30, 40, 50, 10, 20, 30};
+        std::vector<int64_t> p2 = {10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 60, 10, 20, 30};
+        std::vector<int64_t> p3 = {10, 20, 99, 40, 50, 10, 20, 99};
+        a.sync_prefix(p1.data(), p1.size());
+        a.sync_prefix(p2.data(), p2.size());
+        for (int64_t t : p2) b.append((int32_t) t);
+        int32_t oa[8] = {}, ob[8] = {};
+        const int ka = a.propose(8, oa), kb = b.propose(8, ob);
+        bool same = (ka == kb && a.last_match() == b.last_match() && a.history() == b.history());
+        for (int i = 0; same && i < ka; ++i) same = (oa[i] == ob[i]);
+        check(same && ka > 0, "sync_prefix extending matches fresh rebuild");
+        a.sync_prefix(p3.data(), p3.size());
+        b.reset();
+        for (int64_t t : p3) b.append((int32_t) t);
+        const int ka2 = a.propose(8, oa), kb2 = b.propose(8, ob);
+        bool same2 = (ka2 == kb2 && a.last_match() == b.last_match() && a.history() == b.history());
+        for (int i = 0; same2 && i < ka2; ++i) same2 = (oa[i] == ob[i]);
+        check(same2, "sync_prefix diverging matches fresh rebuild");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace

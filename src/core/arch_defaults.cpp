@@ -116,8 +116,11 @@ std::vector<std::pair<std::string, std::string>> gfx1100_default_env(const char*
         // [claude] q4ctx-20261208: no CPU share of the prompt's streamed experts either (the decode misses' rule,
         // generate.cpp q4ctx): the CPU rows quantize the activations to Q8_K where the GPU kernels read Q8_1, so a prompt
         // whose experts the cards do not all hold answered differently (46-prompt set, TP 1M config: 33/46 identical).
-        for (auto& kv : t)
+        for (auto& kv : t) {
             if (kv.first == "STRATA_PREFILL_CPU_SHARE") kv.second = "0";
+            if (kv.first == "STRATA_PREFILL_STREAM_MIN") kv.second = "1";
+        }
+        t.push_back({"STRATA_PREFILL_EQUAL", "1"});
 #endif
     } else if (!tensor_parallel && n_devices == 1) {   // tier C: one card
 #if __has_include("strata/core/geometry_selected.hpp")

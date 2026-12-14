@@ -217,7 +217,11 @@ int main() {
         CHECK(has(a1, "STRATA_PF_NO_GATED", "1") && has(a1, "STRATA_HC_UPMIX", "1") && has(a1, "STRATA_RDNA_MMVQ_WAVE", "3"));
         CHECK(has(a1, "STRATA_PREFILL_EQUAL", "1") && !has(a1, "STRATA_MEGAKERNEL", "1"));     // one card: tier C, not B
         CHECK(has(a2, "STRATA_MEGAKERNEL", "1") && has(a2, "STRATA_TP_PREFILL", "1") && has(a2, "STRATA_DP_PREFILL", "1"));
+#if __has_include("strata/core/geometry_selected.hpp")
+        CHECK(has(a2, "STRATA_PREFILL_EQUAL", "1") && has(a2, "STRATA_PREFILL_STREAM_MIN", "1"));  // q4_lite TP pair
+#else
         CHECK(!has(a2, "STRATA_PREFILL_EQUAL", "1"));                                            // the pair: tier B, not C
+#endif
         CHECK(has(a1, "STRATA_ROUTE_TAIL_SKIP", "0") && has(a2, "STRATA_ROUTE_TAIL_SKIP", "0"));  // never drop experts
         CHECK(gfx1100_default_env("gfx1101", 1, false).empty() && gfx1100_default_env("gfx1151", 1, false).empty());
         CHECK(gfx1100_default_env(nullptr, 1, false).empty() && arch_default_env("gfx1100").empty());

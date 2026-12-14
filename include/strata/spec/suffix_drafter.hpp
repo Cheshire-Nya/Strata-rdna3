@@ -26,6 +26,9 @@ public:
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
+    /// Synchronize history to `tokens[0..n)`: if `tokens` extends the current history, append only the suffix;
+    /// otherwise reset and rebuild (bit-identical to reset() + append(tokens, n)).
+    void sync_prefix(const int64_t* tokens, size_t n);
 
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     int propose(int max_k, int32_t* out);

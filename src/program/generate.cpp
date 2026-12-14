@@ -11915,6 +11915,9 @@ int main(int argc, char** argv) {
         // site; cleared by every other move and every call that keeps the state on the stages (a batched part writes
         // them), and at each request's start
         int64_t tp_clean_cells = -1;
+        // Resident K/V + indexer clean high-water mark (set ONLY by H1 checkpoint move-back and turn-end move-back;
+        // cleared on any non-live resume, restore, KV mode switch, or batched stage write — never carried across dp_shared).
+        int64_t tp_res_clean_cells = -1;
         // [claude] head split (phase3 followup, review-fable-round4 section 3): set by the head split right before the
         // batched sub-part's tp_to(false, ...) - a no-op there, which would clear the credit; that one call keeps it
         bool tp_keep_clean_once = false;
@@ -11930,7 +11933,7 @@ int main(int argc, char** argv) {
         };
         auto tp_to = [&](bool want_tp, int64_t cells, std::string& e) -> bool {
             if (!tp_on || tp_state_tp == want_tp) {
-                if (tp_on && !want_tp) { tp_pre_join(); if (!tp_keep_clean_once) tp_clean_cells = -1; }
+                if (tp_on && !want_tp) { tp_pre_join(); if (!tp_keep_clean_once) tp_clean_cells = -1; tp_res_clean_cells = -1; }
                 tp_keep_clean_once = false;
                 return true;
             }
@@ -11948,9 +11951,13 @@ int main(int argc, char** argv) {
             const int64_t PSc = strata::kernels::qsa_real_shapes().page_size;
             static const bool tp_fwd_skip = [] { const char* v = std::getenv("STRATA_TP_FWD_SKIP"); return v == nullptr || v[0] != '0'; }();
             const int64_t clean = want_tp && tp_fwd_skip && tp_clean_cells > 0 && PSc > 0 ? std::min(tp_clean_cells, cells) / PSc : 0;
+            const int64_t res_clean = want_tp && tp_fwd_skip && tp_res_clean_cells > 0 && PSc > 0 ? std::min(tp_res_clean_cells, cells) / PSc : 0;
             tp_clean_cells = -1;
-            const int64_t skip = want_tp ? std::max(pre, clean) : (tp_back_skip_env && tp_moved_cells > 0 && PSc > 0 ? tp_moved_cells / PSc : 0);
-            if (!strata::core::tp_state_move(g, tp_g, sst, sdev, 2, slb, tst, tp_dev, cells, want_tp, e, skip)) return false;
+            tp_res_clean_cells = -1;
+            const int64_t back_skip = tp_back_skip_env && tp_moved_cells > 0 && PSc > 0 ? tp_moved_cells / PSc : 0;
+            const int64_t skip = want_tp ? std::max(pre, clean) : back_skip;
+            const int64_t res_skip = want_tp ? res_clean : back_skip;
+            if (!strata::core::tp_state_move(g, tp_g, sst, sdev, 2, slb, tst, tp_dev, cells, want_tp, e, skip, -1, res_skip)) return false;
 #if __has_include("strata/core/geometry_selected.hpp")
             // [claude] q4pf3: resident K/V in a shared arena - the foreign session (run_tp) wrote over the TP session's
             // page tables, which tp_state_move does not copy for a resident layer: the identity again
@@ -16601,6 +16608,7 @@ int main(int argc, char** argv) {
                     tp_state_tp = false;
                     tp_moved_cells = -1;
                     tp_clean_cells = -1;
+                    tp_res_clean_cells = -1;
                     std::fprintf(stderr, "strata serve: tensor parallel: K/V %s for a context of %lld cells (STRATA_Q4_STREAM_AT %lld) "
                                          "in %.0f ms; the live session and %zu parked conversations dropped (read from token 0)\n",
                                  streamed ? "resident again" : "streamed from RAM", (long long) want, (long long) kvs_tp_at,
@@ -17074,6 +17082,7 @@ int main(int argc, char** argv) {
                 }
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
                 lent_slot = -1;   // (the main session holds the parked conversation now)
+                tp_res_clean_cells = -1;
                 std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu\n",
                              (long long) resume, from_live ? "live" : "checkpoint",
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
@@ -17083,6 +17092,7 @@ int main(int argc, char** argv) {
                 live_ok = false;
                 checks.clear();
                 cvec_cached = want_cvec;
+                tp_res_clean_cells = -1;
             }
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
@@ -17214,6 +17224,8 @@ int main(int argc, char** argv) {
             struct CkptReleaseGuard { ~CkptReleaseGuard() { strata::core::conversation_checkpoint_release_held(); } } ckpt_release_guard;
             req_times = ReqTimes{};
             tp_clean_cells = -1;
+            if (!from_live || slot_source >= 0 || reread_to > 0 || resume <= 0 || resume > tp_res_clean_cells)
+                tp_res_clean_cells = -1;
             if (use_mtp) mtp.set_prompt_len(n);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
             conversations.limit_reuse(read_from);
@@ -19224,7 +19236,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                if (h1_back) tp_clean_cells = to;   // (only a move back from the pair: a batched part left the TP side behind)
+                if (h1_back) { tp_clean_cells = to; tp_res_clean_cells = to; }   // (only a move back from the pair: a batched part left the TP side behind)
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
                     std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
@@ -19299,8 +19311,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> sbuf((size_t) S, 0);
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
             if (sfx_on) {
-                sfx.reset();
-                for (int64_t t : ids) sfx.append((int32_t) t);
+                sfx.sync_prefix(ids.data(), ids.size());
             }
             if (o.lookup_chain > 0) {
                 extra_sources_reset();
@@ -20561,6 +20572,7 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            if (tp_on && !cancelled && !read_failed) tp_res_clean_cells = (int64_t) consumed.size();
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
