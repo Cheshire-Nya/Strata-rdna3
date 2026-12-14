@@ -1,0 +1,86 @@
+{
+  "exe": "/home/xixi/Strata-rdna3-new/build-q4lite/strata",
+  "cwd": "/home/xixi/qwen4-test/models/q4q4km/q4km",
+  "tokenizer": "/home/xixi/qwen4-test/models/q4q4km/q4km/pack-q4km/tokenizer",
+  "model_name": "qwen4-35b-a3b-abliterated-ud-q4km",
+  "log": "/home/xixi/qwen4-test/models/q4q4km/q4km/strata-q4km.log",
+  "host": "0.0.0.0",
+  "port": 8080,
+  "allowed_hosts": [
+    "model.cheshirenya.top",
+    "hub.cheshirenya.top"
+  ],
+  "backend": "hip",
+  "gpu": [
+    0,
+    1
+  ],
+  "layer_split": "20",
+  "reasoning_budget_tokens": 2048,
+  "name": "qwen4-q4km",
+  "drafting": "dflash2",
+  "dflash2": {
+    "pack": "/home/xixi/qwen4-test/models/q4q4km/q4km/dflash2-pack/qwen4-35b-a3b-dflash2-q8_0.pack",
+    "family": "qwen4",
+    "tap": "block-input"
+  },
+  "user_args": [
+    "--spec",
+    "8",
+    "--draft-conf",
+    "0.35"
+  ],
+  "env": {
+    "GPU_MAX_HW_QUEUES": "8",
+    "STRATA_NO_ARENA_THP": "1",
+    "STRATA_PEER_TRANSPORT": "host",
+    "STRATA_HIP_WMMA": "1",
+    "STRATA_SELECT_WMMA": "1",
+    "STRATA_KV_GROW": "1",
+    "STRATA_PREFILL_STREAM_MIN": "1",
+    "STRATA_PREFILL_EQUAL": "1"
+  },
+  "args": [
+    "--pack",
+    "pack-q4km",
+    "--native",
+    "q4km-trunk40.gguf",
+    "--native-dense-gguf",
+    "q4km-trunk40.gguf",
+    "--ple-gguf",
+    "Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00002-of-00002.gguf",
+    "--expert-profile",
+    "expert-profile.bin",
+    "--expert-cache",
+    "auto",
+    "--spec",
+    "3",
+    "--mtp",
+    "mtp/rt",
+    "--mtp-draft-vocab",
+    "/home/xixi/qwen4-test/models/q4q4km/q4km/dflash2-pack/draft_vocab_full.bin",
+    "--max-context",
+    "524288",
+    "--kv",
+    "int8",
+    "--kv-grow",
+    "--vram-reserve-mib",
+    "512",
+    "--prefill",
+    "16384",
+    "--gpu",
+    "0,1",
+    "--tensor-parallel",
+    "2",
+    "--ple-io",
+    "direct"
+  ],
+  "vision": {
+    "exe": "/home/xixi/Strata-rdna3-new/build-vision/bin/strata-vision",
+    "mmproj": "/home/xixi/qwen4-test/models/q4q4km/q4km/mmproj-Qwen4-BF16.gguf",
+    "model": "/home/xixi/qwen4-test/models/q4q4km/q4km/q4km-trunk40.gguf",
+    "gpu": false,
+    "max_tokens": 512,
+    "threads": 16
+  }
+}
