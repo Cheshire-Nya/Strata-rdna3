@@ -10,6 +10,17 @@
 #include <stdexcept>
 #include <string>
 
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_W16 1   // [claude 12-15] W16: 9..16-row windows take one 16-column launch (each column bitwise its narrow result)
+#define STRATA_MMVF_WIDE_PRE(N, ...) if (n_tok > 8) { launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16, false>, __VA_ARGS__); break; }
+// [claude 12-15] exact 7/8 (each row's arithmetic is the generic loop's: bitwise); harness route_rows: 7.6 -> ~4 us a layer
+#define STRATA_MMVF_X78(N, ...) case 7: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 7, true>, __VA_ARGS__); break; \
+                                case 8: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, true>, __VA_ARGS__); break;
+#else
+#define STRATA_MMVF_X78(N, ...)
+#define STRATA_W16 0
+#define STRATA_MMVF_WIDE_PRE(N, ...)
+#endif
 namespace strata::kernels {
 namespace {
 
@@ -298,7 +309,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
         case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
         case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
-        default: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
+        STRATA_MMVF_X78(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) default: STRATA_MMVF_WIDE_PRE(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
     } break
         switch (mmvf_block_size(n_in)) {
             STRATA_MMVF_M(32); STRATA_MMVF_M(64); STRATA_MMVF_M(96); STRATA_MMVF_M(128);
@@ -335,7 +346,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
-    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
+    if (n_tok < 1 || n_tok > (STRATA_W16 ? 16 : 8) || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
@@ -365,7 +376,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
         case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
         case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
-        default: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
+        STRATA_MMVF_X78(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) default: STRATA_MMVF_WIDE_PRE(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
     } break
     const uint16_t* w_aux = nullptr; float* y_aux = nullptr; const int64_t ldy_aux = 0; const int64_t n_aux = 0;
     switch (mmvf_block_size(n_in)) {
@@ -446,7 +457,7 @@ bool q4_bf16_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w, float* y,
         case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
         case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
         case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
-        default: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
+        STRATA_MMVF_X78(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) default: STRATA_MMVF_WIDE_PRE(N, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, w_aux, y_aux, ldy_aux, (int) n_out); break; \
     } break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_M(32); STRATA_MMVF_M(64); STRATA_MMVF_M(96); STRATA_MMVF_M(128);
@@ -455,6 +466,128 @@ bool q4_bf16_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w, float* y,
 #undef STRATA_MMVF_M
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess) throw std::runtime_error(std::string("q4_bf16_mmvf_pair launch: ") + cudaGetErrorString(result));
+    return true;
+}
+#endif
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude] q8xl-20261214: the UD-Q8_K_XL BF16 projections in the verify windows.  bf16_f32_mmvf_*_kernel read 4 bytes a
+// lane; at 1-2 rows its single-row path reaches ~500 GB/s (2048x8192: 63 us) and from 7 rows it falls to a slow variant
+// (136 us).  Here each wave owns one output row, its lanes load 16-byte weight chunks for all KS 256-value steps up front,
+// the rows' activations come from the cache (a few KB, shared by the block's 8 waves).  FP32 FMAs, a wave butterfly:
+// exact (FP32 activations, FP32 sums), the order differs from the mmvf kernels at rounding level only.
+// gfx1100, weights in DRAM (q8xl harness 12-14), us old -> this: 2048x8192 1 row 63 -> 43, 2 rows 66 -> 46, 7 rows 136 -> 59;
+// 3-6 rows the mmvf kernel is as fast or faster (qkv 46-55 us) and keeps them.
+namespace {
+__device__ __forceinline__ float q8xl_lo(uint32_t u) { return __uint_as_float(u << 16); }
+__device__ __forceinline__ float q8xl_hi(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
+template <int NT, int KS>
+__global__ void __launch_bounds__(256) q8xs_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                                   float* __restrict__ y, int n_out) {
+    constexpr int R = 1, n_in = KS * 256, CH = KS < 8 ? KS : 8;
+    const int lane = threadIdx.x & 31, row0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * R;
+    float acc[R][NT];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NT; ++c) acc[r][c] = 0.f;
+#pragma unroll
+    for (int s0 = 0; s0 < KS; s0 += CH) {
+        uint4 wv[R][CH];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t) (row0 + r) * (size_t) n_in);
+#pragma unroll
+            for (int j = 0; j < CH; ++j) wv[r][j] = wr[(s0 + j) * 32 + lane];
+        }
+#pragma unroll
+        for (int j = 0; j < CH; ++j) {
+            const int e = (s0 + j) * 256 + lane * 8;
+            float4 a[NT], b[NT];
+#pragma unroll
+            for (int c = 0; c < NT; ++c) {
+                a[c] = *reinterpret_cast<const float4*>(x + (size_t) c * n_in + e);
+                b[c] = *reinterpret_cast<const float4*>(x + (size_t) c * n_in + e + 4);
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint4 v = wv[r][j];
+                const float w0 = q8xl_lo(v.x), w1 = q8xl_hi(v.x), w2 = q8xl_lo(v.y), w3 = q8xl_hi(v.y);
+                const float w4 = q8xl_lo(v.z), w5 = q8xl_hi(v.z), w6 = q8xl_lo(v.w), w7 = q8xl_hi(v.w);
+#pragma unroll
+                for (int c = 0; c < NT; ++c) {
+                    float t = acc[r][c];
+                    t = __fmaf_rn(w0, a[c].x, t); t = __fmaf_rn(w1, a[c].y, t); t = __fmaf_rn(w2, a[c].z, t); t = __fmaf_rn(w3, a[c].w, t);
+                    t = __fmaf_rn(w4, b[c].x, t); t = __fmaf_rn(w5, b[c].y, t); t = __fmaf_rn(w6, b[c].z, t); t = __fmaf_rn(w7, b[c].w, t);
+                    acc[r][c] = t;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NT; ++c)
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) acc[r][c] += __shfl_xor(acc[r][c], o, 32);
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int c = 0; c < NT; ++c) y[(size_t) c * n_out + row0 + r] = acc[r][c];
+    }
+}
+template <int KS>
+void q8xs_launch(int nt, const float* x, const uint16_t* w, float* y, int n_out, cudaStream_t st) {
+    const unsigned nb = (unsigned) (n_out / 8);
+    switch (nt) {
+        case 1: q8xs_kernel<1, KS><<<nb, 256, 0, st>>>(x, w, y, n_out); break;
+        case 2: q8xs_kernel<2, KS><<<nb, 256, 0, st>>>(x, w, y, n_out); break;
+        case 3: q8xs_kernel<3, KS><<<nb, 256, 0, st>>>(x, w, y, n_out); break;
+        case 4: q8xs_kernel<4, KS><<<nb, 256, 0, st>>>(x, w, y, n_out); break;
+        case 5: q8xs_kernel<5, KS><<<nb, 256, 0, st>>>(x, w, y, n_out); break;
+        case 6: q8xs_kernel<6, KS><<<nb, 256, 0, st>>>(x, w, y, n_out); break;
+        case 7: q8xs_kernel<7, KS><<<nb, 256, 0, st>>>(x, w, y, n_out); break;
+        default: q8xs_kernel<8, KS><<<nb, 256, 0, st>>>(x, w, y, n_out); break;
+    }
+}
+}  // namespace
+
+bool q8xl_split() {   // [claude 12-16] STRATA_Q8XL_ALL=0: the old row split (3-6 rows on the mmvf pairs)
+    static const bool v = [] { const char* e = std::getenv("STRATA_Q8XL_ALL"); return e != nullptr && e[0] == '0'; }();
+    return v;
+}
+// [claude 12-16] the kernel a BF16 matrix takes is fixed by its shape, never by the window's rows: q8xs for small matrices (<= 2 Mi
+// values: 2048x512 / 512x2048 - 0.63-0.95x mmvf's time at 1-8 rows), mmvf for the large ones (2048x8192 / 2048x4096 / 4096x2048 -
+// mmvf 1.00-1.37x faster at every row count since its 12-15 rework; harness q8xs_t, weights from DRAM).  Exact across window sizes:
+// batched rows = solo rows, and a reply no longer moves with the draft count.  STRATA_Q8XL_MMV=0: mmvf for every matrix.
+bool q8xl_takes(int64_t n_in, int64_t n_out) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q8XL_MMV"); return v == nullptr || v[0] != '0'; }();
+    if (!on || (n_in != 512 && n_in != 2048 && n_in != 4096) || n_out <= 0 || n_out % 8 != 0) return false;
+    return q8xl_split() || n_in * n_out <= (int64_t) 2 << 20;
+}
+bool q8xl_bf16_mmv(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols, void* stream) {
+    const bool on = q8xl_takes(n_in, n_out);
+    // STRATA_Q8XL_ALL=1 (harness): every row count here, not only 1-2 and 7+
+    // [claude 12-16] every row count by default: a row's bits must not depend on its window's size (the 3-6 row mmvf paths sum in
+    // another order: batched != solo, and Q8 replies moved with the draft count).  Each column's bits are the 1-row launch's for
+    // every NT (harness q8xs_nt).  STRATA_Q8XL_ALL=0: the old 1-2 / 7+ split.  Callers' 3-6 row mmvf pairs follow q8xl_split().
+    static const bool all = !q8xl_split();
+    if (!on || ncols < 1 || (!all && ncols >= 3 && ncols <= 6) || (n_in != 512 && n_in != 2048 && n_in != 4096) ||
+        n_out <= 0 || n_out % 8 != 0 || n_out > std::numeric_limits<int>::max() || !x || !w || !y ||
+        (reinterpret_cast<uintptr_t>(x) & 15u) != 0 || (reinterpret_cast<uintptr_t>(w) & 15u) != 0)
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+        const float* xc = x + (size_t) c0 * (size_t) n_in;
+        float* yc = y + (size_t) c0 * (size_t) n_out;
+        if (n_in == 512) q8xs_launch<2>(nc, xc, w, yc, (int) n_out, st);
+        else if (n_in == 2048) q8xs_launch<8>(nc, xc, w, yc, (int) n_out, st);
+        else q8xs_launch<16>(nc, xc, w, yc, (int) n_out, st);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("q8xl_bf16_mmv launch: ") + cudaGetErrorString(e));
     return true;
 }
 #endif

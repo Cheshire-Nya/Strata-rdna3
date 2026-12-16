@@ -29,12 +29,17 @@ This page describes only what the fork adds and how fast it runs. To learn what 
 | Model | Quantization | 1 GPU | 2 GPUs (tensor parallel) | Context | Status |
 |---|---|---|---|---|---|
 | **Qwen4-35B-A3B** | **UD-Q4_K_M** | optimized | optimized | 1K - 1M | current focus; [details](docs/rdna3/QWEN4.md) |
-| Qwen4-35B-A3B | Q8_0 | decode + prefill experts tuned | decode + prefill experts tuned | 1K - 512K tested | in progress; [details](docs/rdna3/QWEN4.md#q8_0) |
+| Qwen4-35B-A3B | **UD-Q8_K_XL** | BF16 projections exact, small-window BF16 kernel | same, BF16 tensor-parallel slices | 1K - 1M | new 12-14; closest to BF16 (first-token KL median 0.037 vs Q8_0 0.054) |
+| Qwen4-35B-A3B | **UD-Q6_K_XL** | Q6_K experts on the fused prefill kernels | same | 1K - 1M | new 12-15; 30 GB, KLD vs BF16 0.032 / 0.022 (wiki / code), about Q8_0 (0.030 / 0.021) |
+| Qwen4-35B-A3B | Q8_0 | decode + prefill experts tuned | decode + prefill experts tuned | 1K - 1M | in progress; [details](docs/rdna3/QWEN4.md#q8_0) |
 | **Qwen3.8-Flash-Next** | **IQ3_S** | optimized | optimized | up to 256K | [details](docs/rdna3/FLASH_NEXT.md) |
 | Qwen3.8-Flash-Next | **UD-IQ4_XS** | optimized | optimized | up to 256K | [details](docs/rdna3/FLASH_NEXT.md) |
 | Qwen3.8-Flash-Next | **UD-Q4_K_XL** | optimized | optimized | up to 256K | [details](docs/rdna3/FLASH_NEXT.md) |
 
 Other upstream models and quantizations still run, but with upstream's untuned kernels.
+
+> **Qwen4 serves one stream at a time.** Support for several streams at once (parallel requests) is work in
+> progress and may take some time. Until then, requests are answered one after another.
 
 **Tested setup:**
 - Linux with ROCm 7.10 (the TheRock wheels).
@@ -52,12 +57,12 @@ Other upstream models and quantizations still run, but with upstream's untuned k
 
 <p align="center"><img src="docs/media/rdna3/qwen4/context-sweep-q4-q8.png" width="100%" alt="Qwen4-35B-A3B UD-Q4_K_M and Q8_0: prefill, English decode and code decode, 1 and 2 RX 7900 XTX, 1K to 1M input"></p>
 
-| tokens/s | UD-Q4_K_M 1 GPU | UD-Q4_K_M 2 GPUs | Q8_0 1 GPU | Q8_0 2 GPUs |
-|---|---|---|---|---|
-| Prefill 16K / 256K / ≈1M | 7,146 / 6,239 / 4,092 | 12,766 / 11,160 / 7,898 | 5,766 / 4,596 / 3,147 | 9,624 / 9,288 / 6,750 |
-| Decode, Python code, at 4K / 256K / ≈1M | 321 / 256 / 245 | 417 / 339 / 331 | 236 / 195 / 199 | 378 / 267 / 258 |
-| Decode, English, at 4K / 256K / ≈1M | 234 / 197 / 187 | 289 / 256 / 242 | 187 / 160 / 161 | 263 / 200 / 198 |
-| Time to first token, 4K / ≈1M prompt | 0.64 s / 256 s | 0.41 s / 133 s | 1.29 s / 333 s | 0.60 s / 156 s |
+| tokens/s | UD-Q4_K_M 1 GPU | UD-Q4_K_M 2 GPUs | Q8_0 1 GPU | Q8_0 2 GPUs | UD-Q8_K_XL 1 GPU | UD-Q8_K_XL 2 GPUs |
+|---|---|---|---|---|---|---|
+| Prefill 16K / 256K / ≈1M | 7,146 / 6,239 / 4,092 | 12,766 / 11,160 / 7,898 | 5,766 / 4,596 / 3,147 | 9,624 / 9,288 / 6,750 | 5,485 / 4,399 / 3,045 | 9,676 / 9,052 / 6,591 |
+| Decode, Python code, at 4K / 256K / ≈1M | 321 / 256 / 245 | 417 / 339 / 331 | 236 / 195 / 199 | 378 / 267 / 258 | 189 / 173 / 183 | 297 / 232 / 231 |
+| Decode, English, at 4K / 256K / ≈1M | 234 / 197 / 187 | 289 / 256 / 242 | 187 / 160 / 161 | 263 / 200 / 198 | 146 / 127 / 133 | 222 / 165 / 172 |
+| Time to first token, 4K / ≈1M prompt | 0.64 s / 256 s | 0.41 s / 133 s | 1.29 s / 333 s | 0.60 s / 156 s | 1.37 s / 345 s | 0.60 s / 159 s |
 
 How these were measured:
 - Median of 3 trials at every length.
@@ -68,6 +73,24 @@ Prompt set v2 asks for "audit reference numbers" instead of "secret codes". With
 refusal text drafts worse, which put dips in the decode curves. With v2, all 336 trials pass with no refusals. Decode speed depends
 on the text, so some points differ from the 2026-12-11 (v1) chart in either direction. Where they are lower, the engine's time per
 decode step is the same or shorter: for example, 2 GPUs at 256K takes 8.54 ms vs 9.18 ms before.
+
+UD-Q8_K_XL (unsloth) keeps 250 dense projections in BF16. They run as BF16 weights times FP32 activations (exact), so its
+dense layers read about twice the bytes of Q8_0's: decode is about 20% slower, prefill about the same. Its columns are the
+same sweep, measured 2026-12-14 on release claude-20261214c-main. Between 96K and 192K on 2 GPUs its K/V streams from RAM
+(the BF16 weights leave less VRAM). Since release claude-20261214d-main the K/V stays resident through 128K on 2 GPUs, borrowing
+expert-cache slots: 96K / 128K prefill +11%, code decode +14% to +21%.
+
+UD-Q6_K_XL (unsloth, 30 GB) keeps Q6_K experts and Q8_0 dense layers. Its quality is close to Q8_0's at 18% less size.
+Measured 2026-12-15, same sweep: 1 GPU on release claude-20261215a-main, 2 GPUs on claude-20261214d-main.
+Since 15a, one card computes its expert-cache misses exactly on the CPU (Q6_K weights x the same Q8_0 activation rows the GPU
+rounds to) instead of reading them over PCIe: 1-GPU decode +9% to +17% (`STRATA_Q6_CPU_Q80=0` restores the GPU-only path).
+
+| tokens/s | UD-Q6_K_XL 1 GPU | UD-Q6_K_XL 2 GPUs |
+|---|---|---|
+| Prefill 16K / 256K / ≈1M | 6,904 / 5,556 / 3,847 | 12,612 / 11,040 / 7,478 |
+| Decode, Python code, at 4K / 256K / ≈1M | 261 / 206 / 218 | 351 / 312 / 250 |
+| Decode, English, at 4K / 256K / ≈1M | 193 / 168 / 160 | 281 / 248 / 188 |
+| Time to first token, 4K / ≈1M prompt | 0.71 s / 273 s | 0.41 s / 141 s |
 
 Q8_0 on one GPU fits only about 6K of its 10K experts, so the expert cache warms up over the first requests. The first-request
 numbers are included in the medians.
